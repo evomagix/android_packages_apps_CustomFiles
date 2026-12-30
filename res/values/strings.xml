@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CustomFiles</string>
+    <string name="wifi_server_channel_name">Wi-Fi File Server</string>
+    <string name="wifi_server_running">Wi-Fi File Server running</string>
+    <string name="wifi_server_stop">Stop server</string>
+</resources>

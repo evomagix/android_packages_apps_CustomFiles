@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Archivos CustomOS</string>
+    <string name="wifi_server_channel_name">Servidor de archivos Wi-Fi</string>
+    <string name="wifi_server_running">Servidor Wi-Fi activo</string>
+    <string name="wifi_server_stop">Detener</string>
+</resources>
