@@ -195,6 +195,7 @@ class WifiFileServerService : Service() {
             }
 
             if (method == "POST" && query.contains("upload=1") && target.isDirectory) {
+                s.soTimeout = 120_000
                 val ct = headers["content-type"].orEmpty()
                 val len = headers["content-length"]?.toLongOrNull() ?: 0L
                 val saved = handleMultipartUpload(input, ct, len, target)
@@ -228,6 +229,34 @@ class WifiFileServerService : Service() {
         return candidate
     }
 
+    private class LimitedInputStream(
+        private val delegate: InputStream,
+        private var remaining: Long,
+    ) : InputStream() {
+        override fun read(): Int {
+            if (remaining <= 0L) return -1
+            val b = delegate.read()
+            if (b >= 0) remaining--
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (remaining <= 0L) return -1
+            val toRead = minOf(len.toLong(), remaining).toInt()
+            val n = delegate.read(b, off, toRead)
+            if (n > 0) remaining -= n
+            return n
+        }
+
+        fun drain() {
+            val skipBuf = ByteArray(8192)
+            while (remaining > 0L) {
+                val n = read(skipBuf, 0, skipBuf.size)
+                if (n <= 0) break
+            }
+        }
+    }
+
     private fun handleMultipartUpload(
         input: InputStream,
         contentType: String,
@@ -235,33 +264,92 @@ class WifiFileServerService : Service() {
         targetDir: File,
     ): Boolean {
         val bIdx = contentType.indexOf("boundary=")
-        if (bIdx < 0 || contentLength <= 0 || contentLength > 512L * 1024L * 1024L) return false
-        val boundary = "--" + contentType.substring(bIdx + 9).trim().trim('"')
-        val data = readExact(input, contentLength.toInt())
-        val boundaryBytes = boundary.toByteArray(Charsets.ISO_8859_1)
+        if (bIdx < 0 || contentLength <= 0L) return false
+        val rawBoundary = contentType.substring(bIdx + 9)
+            .substringBefore(';')
+            .trim()
+            .trim('"')
+        if (rawBoundary.isEmpty()) return false
+        val boundary = "--$rawBoundary"
+        val limited = LimitedInputStream(input, contentLength)
 
-        val start = indexOfBytes(data, boundaryBytes, 0)
-        if (start < 0) return false
-        val headerEnd = indexOfBytes(data, "\r\n\r\n".toByteArray(), start)
-        if (headerEnd < 0) return false
-
-        val partHeader = String(data, start, headerEnd - start, Charsets.UTF_8)
-        val fnMatch = Regex("""filename="([^"]+)"""").find(partHeader) ?: return false
-        val fileName = File(fnMatch.groupValues[1]).name.ifBlank { "upload.bin" }
-
-        val contentStart = headerEnd + 4
-        val nextBoundary = indexOfBytes(data, ("\r\n" + boundary).toByteArray(Charsets.ISO_8859_1), contentStart)
-        if (nextBoundary < contentStart) return false
-
-        val outFile = FileEngine.uniqueTarget(targetDir, fileName)
-        FileOutputStream(outFile).use { fos ->
-            fos.write(data, contentStart, nextBoundary - contentStart)
+        // Advance to the opening boundary line
+        var line: String?
+        var foundStart = false
+        while (true) {
+            line = readLineCrLf(limited) ?: break
+            if (line.startsWith(boundary)) {
+                foundStart = true
+                break
+            }
         }
-        return true
+        if (!foundStart) return false
+
+        // Parse part headers until blank line
+        var fileName: String? = null
+        val fnRegex = Regex("""filename="([^"]+)"""")
+        while (true) {
+            line = readLineCrLf(limited) ?: return false
+            if (line.isEmpty()) break
+            if (fileName == null) {
+                fnRegex.find(line)?.let { match ->
+                    fileName = File(match.groupValues[1]).name.ifBlank { "upload.bin" }
+                }
+            }
+        }
+        val finalName = fileName ?: return false
+
+        // Stream file payload directly to disk in 64 KB chunks while scanning for "\r\n--boundary"
+        val delim = "\r\n$boundary".toByteArray(Charsets.ISO_8859_1)
+        val outFile = FileEngine.uniqueTarget(targetDir, finalName)
+        var foundEnd = false
+
+        val ok = runCatching {
+            BufferedOutputStream(FileOutputStream(outFile), 65536).use { fos ->
+                val buf = ByteArray(65536 + delim.size)
+                var carry = 0
+                while (true) {
+                    val n = limited.read(buf, carry, buf.size - carry)
+                    if (n <= 0) break
+                    val total = carry + n
+                    val idx = indexOfBytes(buf, delim, 0, total)
+                    if (idx >= 0) {
+                        if (idx > 0) fos.write(buf, 0, idx)
+                        foundEnd = true
+                        break
+                    }
+                    val safeToWrite = (total - delim.size).coerceAtLeast(0)
+                    if (safeToWrite > 0) {
+                        fos.write(buf, 0, safeToWrite)
+                        carry = total - safeToWrite
+                        System.arraycopy(buf, safeToWrite, buf, 0, carry)
+                    } else {
+                        carry = total
+                    }
+                }
+                fos.flush()
+            }
+            if (foundEnd) {
+                limited.drain()
+            }
+            foundEnd
+        }.getOrDefault(false)
+
+        if (!ok) {
+            outFile.delete()
+        }
+        return ok
     }
 
-    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray, from: Int): Int {
-        outer@ for (i in from..(haystack.size - needle.size)) {
+    private fun indexOfBytes(
+        haystack: ByteArray,
+        needle: ByteArray,
+        from: Int,
+        limit: Int = haystack.size,
+    ): Int {
+        val maxStart = limit - needle.size
+        if (maxStart < from) return -1
+        outer@ for (i in from..maxStart) {
             for (j in needle.indices) {
                 if (haystack[i + j] != needle[j]) continue@outer
             }
@@ -270,10 +358,10 @@ class WifiFileServerService : Service() {
         return -1
     }
 
-    private fun readLineCrLf(input: InputStream): String? {
+    private fun readLineCrLf(input: InputStream, maxLen: Int = 8192): String? {
         val baos = ByteArrayOutputStream()
         var prev = -1
-        while (true) {
+        while (baos.size() < maxLen) {
             val b = input.read()
             if (b == -1) return if (baos.size() == 0) null else baos.toString("UTF-8")
             if (b == '\n'.code) {
@@ -284,6 +372,7 @@ class WifiFileServerService : Service() {
             baos.write(b)
             prev = b
         }
+        return baos.toString("UTF-8")
     }
 
     private fun readExact(input: InputStream, len: Int): ByteArray {

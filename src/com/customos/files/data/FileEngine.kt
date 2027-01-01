@@ -32,6 +32,14 @@ object FileEngine {
     )
     private val ARCHIVE_EXT = setOf("zip", "jar", "apk", "tar", "gz", "tgz", "7z", "rar", "xz", "bz2")
 
+    fun isImage(file: File): Boolean =
+        !file.isDirectory && file.extension.lowercase(Locale.ROOT) in IMAGE_EXT
+
+    fun isVideo(file: File): Boolean =
+        !file.isDirectory && file.extension.lowercase(Locale.ROOT) in VIDEO_EXT
+
+    fun supportsThumbnail(file: File): Boolean = isImage(file) || isVideo(file)
+
     fun detectViewer(file: File): ViewerType {
         val ext = file.extension.lowercase(Locale.ROOT)
         return when {
@@ -166,42 +174,165 @@ object FileEngine {
         return results
     }
 
-    fun copyOrMove(sources: List<File>, targetDir: File, move: Boolean): Int {
+    fun countFilesRecursive(sources: List<File>, isCancelled: () -> Boolean = { false }): Int {
+        var total = 0
+        fun walk(f: File) {
+            if (isCancelled()) return
+            if (f.isDirectory) {
+                val children = f.listFiles()
+                if (children.isNullOrEmpty()) {
+                    total++
+                } else {
+                    for (c in children) walk(c)
+                }
+            } else if (f.exists()) {
+                total++
+            }
+        }
+        for (src in sources) walk(src)
+        return total.coerceAtLeast(sources.size)
+    }
+
+    fun copyOrMove(
+        sources: List<File>,
+        targetDir: File,
+        move: Boolean,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> },
+    ): Int {
+        val total = countFilesRecursive(sources, isCancelled)
+        var done = 0
         var count = 0
         for (src in sources) {
+            if (isCancelled()) break
             if (!src.exists()) continue
             val dest = uniqueTarget(targetDir, src.name)
             // Prevent copying a directory into itself
             if (src.isDirectory && dest.canonicalPath.startsWith(src.canonicalPath + File.separator)) {
                 continue
             }
+            onProgress(done, total, src.name)
             val ok = if (move) {
-                if (src.renameTo(dest)) true
-                else copyRecursive(src, dest) && src.deleteRecursively()
+                if (src.renameTo(dest)) {
+                    done += countFilesRecursive(listOf(dest), isCancelled)
+                    onProgress(done.coerceAtMost(total), total, src.name)
+                    true
+                } else {
+                    val copied = copyRecursive(src, dest, isCancelled) { name ->
+                        done++
+                        onProgress(done.coerceAtMost(total), total, name)
+                    }
+                    copied && !isCancelled() && src.deleteRecursively()
+                }
             } else {
-                copyRecursive(src, dest)
+                copyRecursive(src, dest, isCancelled) { name ->
+                    done++
+                    onProgress(done.coerceAtMost(total), total, name)
+                }
             }
             if (ok) count++
         }
         return count
     }
 
-    private fun copyRecursive(src: File, dst: File): Boolean = runCatching {
+    private fun copyRecursive(
+        src: File,
+        dst: File,
+        isCancelled: () -> Boolean = { false },
+        onFileCopied: (String) -> Unit = {},
+    ): Boolean = runCatching {
+        if (isCancelled()) return@runCatching false
         if (src.isDirectory) {
             dst.mkdirs()
-            src.listFiles()?.forEach { child ->
-                copyRecursive(child, File(dst, child.name))
+            val children = src.listFiles()
+            if (children.isNullOrEmpty()) {
+                onFileCopied(src.name)
+            } else {
+                for (child in children) {
+                    if (isCancelled()) return@runCatching false
+                    if (!copyRecursive(child, File(dst, child.name), isCancelled, onFileCopied)) {
+                        return@runCatching false
+                    }
+                }
             }
         } else {
             dst.parentFile?.mkdirs()
+            var cancelled = false
             src.inputStream().use { input ->
                 dst.outputStream().use { output ->
-                    input.copyTo(output, 65536)
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        if (isCancelled()) {
+                            cancelled = true
+                            break
+                        }
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
                 }
             }
+            if (cancelled) {
+                dst.delete()
+                return@runCatching false
+            }
+            onFileCopied(src.name)
         }
         true
     }.getOrDefault(false)
+
+    private const val TRASH_DIR_NAME = ".customfiles_trash"
+
+    private fun trashBaseDir(context: Context): File {
+        val extRoot = Environment.getExternalStorageDirectory()
+        val extTrash = if (extRoot != null && extRoot.canWrite()) File(extRoot, TRASH_DIR_NAME) else null
+        return if (extTrash != null && (extTrash.exists() || extTrash.mkdirs())) {
+            extTrash
+        } else {
+            File(context.cacheDir, "trash").apply { mkdirs() }
+        }
+    }
+
+    fun moveToTrash(context: Context, files: List<File>): TrashBatch {
+        val batchDir = File(trashBaseDir(context), "batch_${System.currentTimeMillis()}").apply { mkdirs() }
+        val entries = mutableListOf<Pair<File, File>>()
+        for (src in files) {
+            if (!src.exists()) continue
+            val trashed = uniqueTarget(batchDir, src.name)
+            val moved = src.renameTo(trashed) || (copyRecursive(src, trashed) && src.deleteRecursively())
+            if (moved) {
+                entries.add(trashed to src)
+            }
+        }
+        return TrashBatch(batchDir, entries)
+    }
+
+    fun restoreTrash(batch: TrashBatch): Int {
+        var restored = 0
+        for ((trashed, original) in batch.entries) {
+            if (!trashed.exists()) continue
+            original.parentFile?.mkdirs()
+            val target = if (original.exists()) uniqueTarget(original.parentFile ?: original, original.name) else original
+            val ok = trashed.renameTo(target) || (copyRecursive(trashed, target) && trashed.deleteRecursively())
+            if (ok) restored++
+        }
+        batch.trashDir.deleteRecursively()
+        return restored
+    }
+
+    fun purgeTrash(batch: TrashBatch) {
+        runCatching { batch.trashDir.deleteRecursively() }
+    }
+
+    fun purgeAllStaleTrash(context: Context) {
+        runCatching {
+            val extRoot = Environment.getExternalStorageDirectory()
+            if (extRoot != null) {
+                File(extRoot, TRASH_DIR_NAME).deleteRecursively()
+            }
+            File(context.cacheDir, "trash").deleteRecursively()
+        }
+    }
 
     fun uniqueTarget(dir: File, name: String): File {
         var candidate = File(dir, name)

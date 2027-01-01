@@ -54,8 +54,13 @@ data class FileItem(
     val isDirectory: Boolean = file.isDirectory,
     val sizeBytes: Long = if (file.isDirectory) 0L else file.length(),
     val lastModified: Long = file.lastModified(),
-    val childCount: Int = if (file.isDirectory) (file.list()?.size ?: 0) else 0,
+    val childCount: Int = -1,
     val extension: String = if (file.isDirectory) "" else file.extension.lowercase(),
+)
+
+data class TrashBatch(
+    val trashDir: File,
+    val entries: List<Pair<File, File>>,
 )
 
 data class ZipEntryItem(

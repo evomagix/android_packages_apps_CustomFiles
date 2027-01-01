@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.customos.files.analyzer.StorageAnalysisReport
 import com.customos.files.analyzer.StorageAnalyzer
 import com.customos.files.data.FileEngine
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -68,6 +71,7 @@ fun AnalyzerScreen(
     var report by remember { mutableStateOf<StorageAnalysisReport?>(null) }
     var scanning by remember { mutableStateOf(true) }
     var tick by remember { mutableIntStateOf(0) }
+    var pendingDeleteFiles by remember { mutableStateOf<List<File>?>(null) }
 
     LaunchedEffect(tick) {
         scanning = true
@@ -201,19 +205,7 @@ fun AnalyzerScreen(
                                 }
                                 OutlinedButton(
                                     onClick = {
-                                        scope.launch(Dispatchers.IO) {
-                                            val toRemove = group.files.drop(1)
-                                            var deleted = 0
-                                            toRemove.forEach { if (it.delete()) deleted++ }
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(
-                                                    context,
-                                                    if (isEs) "Borradas $deleted copias duplicadas" else "Deleted $deleted duplicate copies",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                                tick++
-                                            }
-                                        }
+                                        pendingDeleteFiles = group.files.drop(1)
                                     }
                                 ) {
                                     Text(if (isEs) "Conservar 1 y borrar ${group.files.size - 1}" else "Keep 1 & delete ${group.files.size - 1}")
@@ -246,10 +238,7 @@ fun AnalyzerScreen(
                             )
                         }
                         IconButton(onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                f.delete()
-                                withContext(Dispatchers.Main) { tick++ }
-                            }
+                            pendingDeleteFiles = listOf(f)
                         }) {
                             Icon(Icons.Rounded.Delete, contentDescription = null)
                         }
@@ -258,5 +247,46 @@ fun AnalyzerScreen(
                 }
             }
         }
+    }
+
+    pendingDeleteFiles?.let { files ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteFiles = null },
+            title = { Text(if (isEs) "Eliminar (${files.size})" else "Delete (${files.size})") },
+            text = {
+                Text(
+                    if (files.size == 1) {
+                        if (isEs) "¿Eliminar permanentemente «${files.first().name}»?"
+                        else "Permanently delete \"${files.first().name}\"?"
+                    } else {
+                        if (isEs) "¿Eliminar permanentemente los ${files.size} archivos seleccionados?"
+                        else "Permanently delete ${files.size} selected files?"
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val toDelete = files
+                    pendingDeleteFiles = null
+                    scope.launch(Dispatchers.IO) {
+                        var deleted = 0
+                        toDelete.forEach { if (it.delete()) deleted++ }
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                context,
+                                if (isEs) "Eliminados $deleted archivos" else "Deleted $deleted files",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            tick++
+                        }
+                    }
+                }) { Text(if (isEs) "Eliminar" else "Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteFiles = null }) {
+                    Text(if (isEs) "Cancelar" else "Cancel")
+                }
+            }
+        )
     }
 }

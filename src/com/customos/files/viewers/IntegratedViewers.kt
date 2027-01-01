@@ -16,6 +16,7 @@ import android.os.ParcelFileDescriptor
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -108,6 +109,8 @@ fun IntegratedFileViewer(
     onClose: () -> Unit,
     onExtracted: () -> Unit = {},
 ) {
+    BackHandler(onBack = onClose)
+
     when (viewerType) {
         ViewerType.PDF -> PdfViewerScreen(file, isEs, onClose)
         ViewerType.TEXT_CODE -> TextCodeViewerScreen(file, isEs, onClose)

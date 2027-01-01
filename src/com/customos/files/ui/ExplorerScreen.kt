@@ -5,9 +5,13 @@
 
 package com.customos.files.ui
 
+import android.graphics.Bitmap
 import android.os.Environment
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -23,6 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.AudioFile
@@ -44,11 +53,13 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
@@ -72,6 +83,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,11 +102,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.customos.files.data.ClipboardOp
 import com.customos.files.data.FileCategory
@@ -100,13 +119,24 @@ import com.customos.files.data.FileEngine
 import com.customos.files.data.FileItem
 import com.customos.files.data.SortMode
 import com.customos.files.data.StorageRoot
+import com.customos.files.data.ThumbnailCache
+import com.customos.files.data.TrashBatch
 import com.customos.files.data.ViewerType
 import com.customos.files.data.ZipEngine
 import com.customos.files.vault.PrivateVault
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private data class FileOpProgress(
+    val title: String,
+    val currentItem: String = "",
+    val done: Int = 0,
+    val total: Int = 0,
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -125,6 +155,7 @@ fun ExplorerScreen(
     var items by remember { mutableStateOf<List<FileItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var showHidden by remember { mutableStateOf(false) }
+    var gridView by remember { mutableStateOf(false) }
     var sortMode by remember { mutableStateOf(SortMode.NAME_ASC) }
     var sortMenuOpen by remember { mutableStateOf(false) }
     var searchActive by remember { mutableStateOf(false) }
@@ -137,6 +168,16 @@ fun ExplorerScreen(
     var renameTarget by remember { mutableStateOf<FileItem?>(null) }
     var detailTarget by remember { mutableStateOf<FileItem?>(null) }
     var confirmDelete by remember { mutableStateOf<List<File>?>(null) }
+
+    var activeOp by remember { mutableStateOf<FileOpProgress?>(null) }
+    var activeOpCancel by remember { mutableStateOf<AtomicBoolean?>(null) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    var pendingTrashBatch by remember { mutableStateOf<TrashBatch?>(null) }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { FileEngine.purgeAllStaleTrash(context) }
+    }
 
     LaunchedEffect(initialDirPath) {
         if (!initialDirPath.isNullOrBlank()) {
@@ -169,7 +210,28 @@ fun ExplorerScreen(
     val inSelection = selectedPaths.isNotEmpty()
     val inListing = currentDir != null || activeCategory != null || (searchActive && searchQuery.isNotBlank())
 
+    fun navigateUp() {
+        when {
+            inSelection -> selectedPaths = emptySet()
+            searchActive -> {
+                searchActive = false
+                searchQuery = ""
+            }
+            activeCategory != null -> activeCategory = null
+            currentDir != null -> {
+                val parent = currentDir?.parentFile
+                val isRoot = storageRoots.any { it.path == currentDir?.absolutePath }
+                currentDir = if (isRoot || parent == null || !parent.canRead()) null else parent
+            }
+        }
+    }
+
+    BackHandler(enabled = inSelection || inListing || searchActive) {
+        navigateUp()
+    }
+
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             if (inSelection) {
                 TopAppBar(
@@ -193,18 +255,44 @@ fun ExplorerScreen(
                         IconButton(onClick = {
                             val srcs = selectedPaths.map { File(it) }
                             val destDir = currentDir ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                            val cancelFlag = AtomicBoolean(false)
+                            val finishedFlag = AtomicBoolean(false)
+                            val opTitle = if (isEs) "Comprimiendo ZIP…" else "Creating ZIP…"
+                            activeOpCancel = cancelFlag
+                            activeOp = FileOpProgress(title = opTitle, total = srcs.size)
+                            selectedPaths = emptySet()
                             scope.launch(Dispatchers.IO) {
                                 val outZip = FileEngine.uniqueTarget(destDir, "archivo.zip")
-                                val n = runCatching { ZipEngine.createZip(srcs, outZip) }.getOrDefault(-1)
-                                withContext(Dispatchers.Main) {
-                                    selectedPaths = emptySet()
+                                val n = try {
+                                    runCatching {
+                                        ZipEngine.createZip(
+                                            sources = srcs,
+                                            outputZip = outZip,
+                                            isCancelled = { cancelFlag.get() },
+                                            onProgress = { done, total, name ->
+                                                if (!finishedFlag.get()) {
+                                                    scope.launch(Dispatchers.Main) {
+                                                        if (!finishedFlag.get()) {
+                                                            activeOp = FileOpProgress(opTitle, name, done, total)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }.getOrDefault(-1)
+                                } finally {
+                                    finishedFlag.set(true)
+                                }
+                                withContext(NonCancellable + Dispatchers.Main) {
+                                    activeOp = null
+                                    activeOpCancel = null
                                     refreshTick++
-                                    Toast.makeText(
-                                        context,
-                                        if (n >= 0) (if (isEs) "ZIP creado: ${outZip.name}" else "ZIP created: ${outZip.name}")
-                                        else (if (isEs) "Error al comprimir" else "Compression failed"),
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                    val msg = when {
+                                        n == -2 || cancelFlag.get() -> if (isEs) "Compresión cancelada" else "Compression cancelled"
+                                        n >= 0 -> if (isEs) "ZIP creado: ${outZip.name}" else "ZIP created: ${outZip.name}"
+                                        else -> if (isEs) "Error al comprimir" else "Compression failed"
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }) { Icon(Icons.Rounded.FolderZip, contentDescription = null) }
@@ -250,18 +338,8 @@ fun ExplorerScreen(
                         )
                     },
                     navigationIcon = {
-                        if (inListing) {
-                            IconButton(onClick = {
-                                when {
-                                    searchActive -> { searchActive = false; searchQuery = "" }
-                                    activeCategory != null -> activeCategory = null
-                                    currentDir != null -> {
-                                        val parent = currentDir?.parentFile
-                                        val isRoot = storageRoots.any { it.path == currentDir?.absolutePath }
-                                        currentDir = if (isRoot || parent == null || !parent.canRead()) null else parent
-                                    }
-                                }
-                            }) {
+                        if (inListing || searchActive) {
+                            IconButton(onClick = { navigateUp() }) {
                                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
                             }
                         }
@@ -271,6 +349,14 @@ fun ExplorerScreen(
                             searchActive = !searchActive
                             if (!searchActive) searchQuery = ""
                         }) { Icon(Icons.Rounded.Search, contentDescription = null) }
+                        if (inListing) {
+                            IconButton(onClick = { gridView = !gridView }) {
+                                Icon(
+                                    if (gridView) Icons.AutoMirrored.Rounded.ViewList else Icons.Rounded.GridView,
+                                    contentDescription = null
+                                )
+                            }
+                        }
                         if (currentDir != null) {
                             IconButton(onClick = { showHidden = !showHidden }) {
                                 Icon(
@@ -307,18 +393,48 @@ fun ExplorerScreen(
                             onClick = {
                                 val clip = clipboard ?: return@FloatingActionButton
                                 val dst = currentDir ?: return@FloatingActionButton
+                                val isMove = clip.operation == ClipboardOp.MOVE
+                                val cancelFlag = AtomicBoolean(false)
+                                val finishedFlag = AtomicBoolean(false)
+                                val opTitle = if (isMove) {
+                                    if (isEs) "Moviendo archivos…" else "Moving files…"
+                                } else {
+                                    if (isEs) "Copiando archivos…" else "Copying files…"
+                                }
+                                activeOpCancel = cancelFlag
+                                activeOp = FileOpProgress(title = opTitle, total = clip.paths.size)
                                 scope.launch(Dispatchers.IO) {
-                                    val count = FileEngine.copyOrMove(
-                                        clip.paths.map { File(it) },
-                                        dst,
-                                        clip.operation == ClipboardOp.MOVE
-                                    )
-                                    withContext(Dispatchers.Main) {
-                                        clipboard = null
+                                    val count = try {
+                                        FileEngine.copyOrMove(
+                                            sources = clip.paths.map { File(it) },
+                                            targetDir = dst,
+                                            move = isMove,
+                                            isCancelled = { cancelFlag.get() },
+                                            onProgress = { done, total, name ->
+                                                if (!finishedFlag.get()) {
+                                                    scope.launch(Dispatchers.Main) {
+                                                        if (!finishedFlag.get()) {
+                                                            activeOp = FileOpProgress(opTitle, name, done, total)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    } finally {
+                                        finishedFlag.set(true)
+                                    }
+                                    withContext(NonCancellable + Dispatchers.Main) {
+                                        val wasCancelled = cancelFlag.get()
+                                        activeOp = null
+                                        activeOpCancel = null
+                                        if (!wasCancelled) {
+                                            clipboard = null
+                                        }
                                         refreshTick++
                                         Toast.makeText(
                                             context,
-                                            if (isEs) "$count elementos pegados" else "$count items pasted",
+                                            if (wasCancelled) (if (isEs) "Operación cancelada" else "Operation cancelled")
+                                            else (if (isEs) "$count elementos pegados" else "$count items pasted"),
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     }
@@ -374,6 +490,56 @@ fun ExplorerScreen(
                         text = if (isEs) "Carpeta vacía" else "Folder is empty",
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            } else if (gridView) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 116.dp),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 92.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    gridItems(items, key = { it.path }) { item ->
+                        val selected = item.path in selectedPaths
+                        FileGridItem(
+                            item = item,
+                            selected = selected,
+                            isEs = isEs,
+                            onClick = {
+                                if (inSelection) {
+                                    selectedPaths = if (selected) selectedPaths - item.path else selectedPaths + item.path
+                                } else if (item.isDirectory) {
+                                    activeCategory = null
+                                    currentDir = item.file
+                                } else {
+                                    onOpenFile(item.file, FileEngine.detectViewer(item.file))
+                                }
+                            },
+                            onLongClick = {
+                                selectedPaths = if (selected) selectedPaths - item.path else selectedPaths + item.path
+                            },
+                            onRename = { renameTarget = item },
+                            onDetails = { detailTarget = item },
+                            onVault = {
+                                if (item.file.isFile) {
+                                    scope.launch(Dispatchers.IO) {
+                                        val ok = runCatching { PrivateVault.lockFile(context, item.file, true); true }.getOrDefault(false)
+                                        withContext(Dispatchers.Main) {
+                                            refreshTick++
+                                            Toast.makeText(
+                                                context,
+                                                if (ok) (if (isEs) "Movido a la bóveda privada" else "Moved to private vault")
+                                                else (if (isEs) "Error al cifrar" else "Encryption failed"),
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            },
+                            onShare = { FileEngine.shareFiles(context, listOf(item.file)) },
+                            onDelete = { confirmDelete = listOf(item.file) }
+                        )
+                    }
                 }
             } else {
                 LazyColumn(
@@ -504,8 +670,11 @@ fun ExplorerScreen(
 
     detailTarget?.let { item ->
         var sha256 by remember(item) { mutableStateOf<String?>(null) }
+        var folderCount by remember(item) { mutableStateOf<Int?>(null) }
         LaunchedEffect(item) {
-            if (item.file.isFile && item.sizeBytes <= 250L * 1024L * 1024L) {
+            if (item.isDirectory) {
+                folderCount = withContext(Dispatchers.IO) { item.file.list()?.size ?: 0 }
+            } else if (item.file.isFile && item.sizeBytes <= 250L * 1024L * 1024L) {
                 sha256 = withContext(Dispatchers.IO) { FileEngine.computeSha256(item.file) }
             }
         }
@@ -515,7 +684,13 @@ fun ExplorerScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("${if (isEs) "Ruta" else "Path"}: ${item.path}", style = MaterialTheme.typography.bodySmall)
-                    if (!item.isDirectory) {
+                    if (item.isDirectory) {
+                        val countText = folderCount?.toString() ?: "…"
+                        Text(
+                            "${if (isEs) "Elementos" else "Items"}: $countText",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
                         Text("${if (isEs) "Tamaño" else "Size"}: ${FileEngine.formatSize(item.sizeBytes)}", style = MaterialTheme.typography.bodySmall)
                     }
                     Text("${if (isEs) "Modificado" else "Modified"}: ${FileEngine.formatDate(item.lastModified)}", style = MaterialTheme.typography.bodySmall)
@@ -536,24 +711,93 @@ fun ExplorerScreen(
             title = { Text(if (isEs) "Eliminar (${files.size})" else "Delete (${files.size})") },
             text = {
                 Text(
-                    if (isEs) "¿Eliminar permanentemente los elementos seleccionados?"
-                    else "Permanently delete selected items?"
+                    if (isEs) "¿Mover los elementos seleccionados a la papelera? Podrás deshacerlo inmediatamente."
+                    else "Move selected items to trash? You can undo immediately."
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    scope.launch(Dispatchers.IO) {
-                        files.forEach { it.deleteRecursively() }
-                        withContext(Dispatchers.Main) {
-                            selectedPaths = emptySet()
-                            confirmDelete = null
+                    val toTrash = files
+                    confirmDelete = null
+                    selectedPaths = emptySet()
+                    scope.launch {
+                        val prev = pendingTrashBatch
+                        pendingTrashBatch = null
+                        val batch = withContext(Dispatchers.IO) {
+                            if (prev != null) FileEngine.purgeTrash(prev)
+                            FileEngine.moveToTrash(context, toTrash)
+                        }
+                        if (batch.entries.isEmpty()) {
                             refreshTick++
+                            return@launch
+                        }
+                        pendingTrashBatch = batch
+                        refreshTick++
+                        val result = snackbarHostState.showSnackbar(
+                            message = if (isEs) "${batch.entries.size} elementos eliminados"
+                            else "${batch.entries.size} items deleted",
+                            actionLabel = if (isEs) "Deshacer" else "Undo",
+                            duration = SnackbarDuration.Long
+                        )
+                        if (result == SnackbarResult.ActionPerformed) {
+                            val restored = withContext(Dispatchers.IO) { FileEngine.restoreTrash(batch) }
+                            if (pendingTrashBatch == batch) pendingTrashBatch = null
+                            refreshTick++
+                            Toast.makeText(
+                                context,
+                                if (isEs) "Restaurados $restored elementos" else "Restored $restored items",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            withContext(Dispatchers.IO) { FileEngine.purgeTrash(batch) }
+                            if (pendingTrashBatch == batch) pendingTrashBatch = null
                         }
                     }
                 }) { Text(if (isEs) "Eliminar" else "Delete") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = null }) { Text(if (isEs) "Cancelar" else "Cancel") }
+            }
+        )
+    }
+
+    activeOp?.let { op ->
+        AlertDialog(
+            onDismissRequest = { /* Keep modal while running; use Cancel button */ },
+            title = { Text(op.title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (op.total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (op.done.toFloat() / op.total.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                        )
+                        Text(
+                            text = "${op.done} / ${op.total}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (op.currentItem.isNotBlank()) {
+                        Text(
+                            text = op.currentItem,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = {
+                    activeOpCancel?.set(true)
+                }) { Text(if (isEs) "Cancelar" else "Cancel") }
             }
         )
     }
@@ -737,6 +981,182 @@ private fun fileIcon(item: FileItem): ImageVector = when {
     else -> Icons.AutoMirrored.Rounded.InsertDriveFile
 }
 
+@Composable
+private fun FileThumbnail(
+    item: FileItem,
+    selected: Boolean,
+    size: Dp,
+    decodePx: Int,
+    modifier: Modifier = Modifier,
+) {
+    val supportsThumb = remember(item.path, item.isDirectory) { FileEngine.supportsThumbnail(item.file) }
+    var bitmap by remember(item.path, item.lastModified, decodePx) {
+        mutableStateOf<Bitmap?>(if (supportsThumb) ThumbnailCache.getCached(item.file, decodePx) else null)
+    }
+
+    LaunchedEffect(item.path, item.lastModified, decodePx, supportsThumb) {
+        if (supportsThumb && bitmap == null) {
+            bitmap = ThumbnailCache.loadThumbnail(item.file, decodePx)
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = item.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (FileEngine.isVideo(item.file)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.25f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayCircle,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.9f),
+                        modifier = Modifier.size((size.value * 0.42f).dp.coerceIn(18.dp, 36.dp))
+                    )
+                }
+            }
+        } else {
+            Icon(
+                imageVector = if (selected) Icons.Rounded.CheckCircle else fileIcon(item),
+                contentDescription = null,
+                tint = if (item.isDirectory || selected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size((size.value * 0.72f).dp.coerceIn(28.dp, 48.dp))
+            )
+        }
+        if (selected && bmp != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FileGridItem(
+    item: FileItem,
+    selected: Boolean,
+    isEs: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onRename: () -> Unit,
+    onDetails: () -> Unit,
+    onVault: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer
+    else MaterialTheme.colorScheme.surfaceContainerLow
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = containerColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Column(modifier = Modifier.padding(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)),
+                contentAlignment = Alignment.Center
+            ) {
+                FileThumbnail(
+                    item = item,
+                    selected = selected,
+                    size = 96.dp,
+                    decodePx = 256,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(modifier = Modifier.align(Alignment.TopEnd)) {
+                    IconButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.MoreVert,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(if (isEs) "Renombrar" else "Rename") },
+                            onClick = { menuOpen = false; onRename() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isEs) "Detalles y SHA-256" else "Details & SHA-256") },
+                            leadingIcon = { Icon(Icons.Rounded.Info, null) },
+                            onClick = { menuOpen = false; onDetails() }
+                        )
+                        if (!item.isDirectory) {
+                            DropdownMenuItem(
+                                text = { Text(if (isEs) "Mover a Bóveda Privada" else "Move to Private Vault") },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, null) },
+                                onClick = { menuOpen = false; onVault() }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (isEs) "Compartir" else "Share") },
+                                leadingIcon = { Icon(Icons.Rounded.Share, null) },
+                                onClick = { menuOpen = false; onShare() }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(if (isEs) "Eliminar" else "Delete") },
+                            leadingIcon = { Icon(Icons.Rounded.Delete, null) },
+                            onClick = { menuOpen = false; onDelete() }
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = if (item.isDirectory) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (item.isDirectory) (if (isEs) "Carpeta" else "Folder")
+                else FileEngine.formatSize(item.sizeBytes),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileRowItem(
@@ -763,12 +1183,11 @@ private fun FileRowItem(
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = if (selected) Icons.Rounded.CheckCircle else fileIcon(item),
-                contentDescription = null,
-                tint = if (item.isDirectory || selected) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(32.dp)
+            FileThumbnail(
+                item = item,
+                selected = selected,
+                size = 42.dp,
+                decodePx = 128
             )
             Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -780,8 +1199,8 @@ private fun FileRowItem(
                     overflow = TextOverflow.Ellipsis
                 )
                 val subtitle = if (item.isDirectory) {
-                    if (isEs) "${item.childCount} elementos • ${FileEngine.formatDate(item.lastModified)}"
-                    else "${item.childCount} items • ${FileEngine.formatDate(item.lastModified)}"
+                    if (isEs) "Carpeta • ${FileEngine.formatDate(item.lastModified)}"
+                    else "Folder • ${FileEngine.formatDate(item.lastModified)}"
                 } else {
                     "${FileEngine.formatSize(item.sizeBytes)} • ${FileEngine.formatDate(item.lastModified)}"
                 }

@@ -70,27 +70,48 @@ object ZipEngine {
         return extracted
     }
 
-    fun createZip(sources: List<File>, outputZip: File): Int {
+    fun createZip(
+        sources: List<File>,
+        outputZip: File,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> },
+    ): Int {
         outputZip.parentFile?.mkdirs()
+        val total = FileEngine.countFilesRecursive(sources, isCancelled)
         var added = 0
+        var cancelled = false
         val buf = ByteArray(65536)
         ZipOutputStream(BufferedOutputStream(FileOutputStream(outputZip))).use { zos ->
             fun addNode(file: File, basePath: String) {
+                if (isCancelled()) {
+                    cancelled = true
+                    return
+                }
                 val entryName = if (basePath.isEmpty()) file.name else "$basePath/${file.name}"
                 if (file.isDirectory) {
                     val children = file.listFiles()
                     if (children.isNullOrEmpty()) {
                         zos.putNextEntry(ZipEntry("$entryName/"))
                         zos.closeEntry()
+                        onProgress(added.coerceAtMost(total), total, file.name)
                     } else {
                         for (child in children) {
+                            if (isCancelled()) {
+                                cancelled = true
+                                return
+                            }
                             addNode(child, entryName)
                         }
                     }
                 } else if (file.isFile) {
+                    onProgress(added.coerceAtMost(total), total, file.name)
                     zos.putNextEntry(ZipEntry(entryName))
                     BufferedInputStream(FileInputStream(file)).use { bis ->
                         while (true) {
+                            if (isCancelled()) {
+                                cancelled = true
+                                return
+                            }
                             val n = bis.read(buf)
                             if (n <= 0) break
                             zos.write(buf, 0, n)
@@ -98,13 +119,22 @@ object ZipEngine {
                     }
                     zos.closeEntry()
                     added++
+                    onProgress(added.coerceAtMost(total), total, file.name)
                 }
             }
             for (src in sources) {
+                if (isCancelled()) {
+                    cancelled = true
+                    break
+                }
                 if (src.exists() && src.canonicalPath != outputZip.canonicalPath) {
                     addNode(src, "")
                 }
             }
+        }
+        if (cancelled) {
+            outputZip.delete()
+            return -2
         }
         return added
     }
