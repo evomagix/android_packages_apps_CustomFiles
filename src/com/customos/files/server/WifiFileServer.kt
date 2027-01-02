@@ -12,8 +12,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Environment
 import android.os.IBinder
+import android.webkit.MimeTypeMap
 import com.customos.files.CustomFilesActivity
 import com.customos.files.R
 import com.customos.files.data.FileEngine
@@ -35,16 +37,29 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
+data class SharedPayload(
+    val name: String,
+    val uri: Uri? = null,
+    val file: File? = null,
+    val textContent: ByteArray? = null,
+    val mimeType: String = "application/octet-stream",
+    val sizeBytes: Long = -1L,
+)
+
 data class WifiServerState(
     val running: Boolean = false,
     val url: String = "",
     val rootPath: String = Environment.getExternalStorageDirectory().absolutePath,
     val pin: String = "",
     val port: Int = 8080,
+    val shareUrl: String = "",
+    val sharedFileName: String = "",
+    val shareOnly: Boolean = false,
 )
 
 /**
- * Lightweight local Wi-Fi HTTP file server (browse, download, upload from PC browser).
+ * Lightweight local Wi-Fi HTTP file server (browse, download, upload from PC browser,
+ * plus instant `/share/<name>` single-file sharing with QR code).
  */
 class WifiFileServerService : Service() {
 
@@ -54,12 +69,34 @@ class WifiFileServerService : Service() {
     private var rootDir: File = Environment.getExternalStorageDirectory()
     private var sessionPin: String = ""
     private var port: Int = 8080
+    @Volatile private var sharedPayload: SharedPayload? = null
+    @Volatile private var shareStartedServer = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopServer()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                sharedPayload = null
+                shareStartedServer = false
+                stopServer()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_SHARE -> {
+                clearShareOnly()
+                return if (running) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_SHARE_FILE -> {
+                configureSharedPayload(intent)
+                if (!running) {
+                    shareStartedServer = true
+                    sessionPin = ""
+                    port = intent.getIntExtra(EXTRA_PORT, 8080)
+                    startServer(shareOnly = true)
+                } else {
+                    refreshShareStateAndNotification()
+                }
+                return START_STICKY
+            }
         }
         val path = intent?.getStringExtra(EXTRA_ROOT_PATH)
         if (!path.isNullOrBlank()) {
@@ -68,11 +105,18 @@ class WifiFileServerService : Service() {
         }
         sessionPin = intent?.getStringExtra(EXTRA_PIN).orEmpty()
         port = intent?.getIntExtra(EXTRA_PORT, 8080) ?: 8080
-        startServer()
+        shareStartedServer = false
+        if (running) {
+            refreshShareStateAndNotification()
+        } else {
+            startServer(shareOnly = false)
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        clearShareCache()
+        sharedPayload = null
         stopServer()
         executor.shutdownNow()
         super.onDestroy()
@@ -80,20 +124,148 @@ class WifiFileServerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun startServer() {
-        if (running) return
+    private fun configureSharedPayload(intent: Intent) {
+        val rawName = intent.getStringExtra(EXTRA_SHARE_NAME).orEmpty().trim()
+        val mime = intent.getStringExtra(EXTRA_SHARE_MIME).orEmpty().ifBlank { "application/octet-stream" }
+        val sizeExtra = intent.getLongExtra(EXTRA_SHARE_SIZE, -1L)
+        val uri = intent.getParcelableExtra(EXTRA_SHARE_URI, Uri::class.java) ?: intent.data
+        val filePath = intent.getStringExtra(EXTRA_SHARE_FILE_PATH)
+        val textExtra = intent.getStringExtra(EXTRA_SHARE_TEXT)
+
+        val safeName = sanitizeShareFileName(rawName, mime, textExtra != null && uri == null && filePath == null)
+        when {
+            !filePath.isNullOrBlank() -> {
+                val f = File(filePath)
+                if (f.exists() && f.isFile) {
+                    sharedPayload = SharedPayload(
+                        name = safeName,
+                        file = f,
+                        mimeType = FileEngine.getMimeType(f).let { if (it == "*/*") mime else it },
+                        sizeBytes = f.length()
+                    )
+                }
+            }
+            uri != null -> {
+                sharedPayload = SharedPayload(
+                    name = safeName,
+                    uri = uri,
+                    mimeType = contentResolver.getType(uri) ?: mime,
+                    sizeBytes = sizeExtra
+                )
+            }
+            !textExtra.isNullOrEmpty() -> {
+                val bytes = textExtra.toByteArray(Charsets.UTF_8)
+                sharedPayload = SharedPayload(
+                    name = safeName,
+                    textContent = bytes,
+                    mimeType = "text/plain; charset=utf-8",
+                    sizeBytes = bytes.size.toLong()
+                )
+            }
+        }
+    }
+
+    private fun sanitizeShareFileName(rawName: String, mime: String, isText: Boolean): String {
+        val cleaned = File(rawName).name
+            .replace(Regex("""[\r\n\t/\\:*?"<>|]"""), "_")
+            .trim()
+        if (cleaned.isNotEmpty()) return cleaned
+        if (isText) return "shared_text.txt"
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+        return if (!ext.isNullOrBlank()) "shared_file.$ext" else "shared_file"
+    }
+
+    private fun buildShareUrl(baseUrl: String, payload: SharedPayload?): String {
+        if (baseUrl.isBlank() || payload == null) return ""
+        val encName = URLEncoder.encode(payload.name, "UTF-8").replace("+", "%20")
+        return "$baseUrl/share/$encName"
+    }
+
+    private fun refreshShareStateAndNotification() {
+        val cur = _state.value
+        if (!running) return
+        val baseUrl = cur.url.ifBlank {
+            val ip = detectWifiIpv4() ?: "127.0.0.1"
+            "http://$ip:$port"
+        }
+        val payload = sharedPayload
+        val shareUrl = buildShareUrl(baseUrl, payload)
+        _state.value = cur.copy(
+            running = true,
+            url = baseUrl,
+            rootPath = rootDir.absolutePath,
+            pin = sessionPin,
+            port = port,
+            shareUrl = shareUrl,
+            sharedFileName = payload?.name.orEmpty(),
+            shareOnly = shareStartedServer,
+        )
+        val notifTarget = shareUrl.ifBlank { baseUrl }
+        getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification(notifTarget))
+    }
+
+    private fun clearShareOnly() {
+        clearShareCache()
+        sharedPayload = null
+        if (shareStartedServer) {
+            shareStartedServer = false
+            stopServer()
+            stopSelf()
+        } else if (running) {
+            _state.value = _state.value.copy(shareUrl = "", sharedFileName = "", shareOnly = false)
+            getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIF_ID, buildNotification(_state.value.url))
+        } else {
+            _state.value = _state.value.copy(shareUrl = "", sharedFileName = "", shareOnly = false)
+        }
+    }
+
+    private fun startServer(shareOnly: Boolean = false) {
+        if (running) {
+            refreshShareStateAndNotification()
+            return
+        }
         val ip = detectWifiIpv4() ?: "127.0.0.1"
-        val url = "http://$ip:$port"
-        startForeground(NOTIF_ID, buildNotification(url))
+        val baseUrl = "http://$ip:$port"
+        val payload = sharedPayload
+        val shareUrl = buildShareUrl(baseUrl, payload)
+        val notifText = if (shareOnly && shareUrl.isNotBlank()) shareUrl else baseUrl
+
+        startForeground(NOTIF_ID, buildNotification(notifText))
         running = true
-        _state.value = WifiServerState(true, url, rootDir.absolutePath, sessionPin, port)
 
         executor.execute {
+            val boundSocket = openServerSocket(port)
+            if (boundSocket == null) {
+                stopServer()
+                stopSelf()
+                return@execute
+            }
+            serverSocket = boundSocket
+            val actualPort = boundSocket.localPort
+            port = actualPort
+            val actualBaseUrl = "http://$ip:$actualPort"
+            val actualPayload = sharedPayload
+            val actualShareUrl = buildShareUrl(actualBaseUrl, actualPayload)
+            _state.value = WifiServerState(
+                running = true,
+                url = actualBaseUrl,
+                rootPath = rootDir.absolutePath,
+                pin = sessionPin,
+                port = actualPort,
+                shareUrl = actualShareUrl,
+                sharedFileName = actualPayload?.name.orEmpty(),
+                shareOnly = shareStartedServer,
+            )
+            if (actualPort != 8080 || actualShareUrl.isNotBlank()) {
+                val updatedText = if (shareOnly && actualShareUrl.isNotBlank()) actualShareUrl else actualBaseUrl
+                getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIF_ID, buildNotification(updatedText))
+            }
+
             runCatching {
-                val ss = ServerSocket(port)
-                serverSocket = ss
-                while (running && !ss.isClosed) {
-                    val client = ss.accept()
+                while (running && !boundSocket.isClosed) {
+                    val client = boundSocket.accept()
                     executor.execute { handleClient(client) }
                 }
             }.onFailure {
@@ -102,12 +274,28 @@ class WifiFileServerService : Service() {
         }
     }
 
+    private fun openServerSocket(preferredPort: Int): ServerSocket? {
+        runCatching { return ServerSocket(preferredPort) }
+        return runCatching { ServerSocket(0) }.getOrNull()
+    }
+
     private fun stopServer() {
         running = false
+        clearShareCache()
         runCatching { serverSocket?.close() }
         serverSocket = null
-        _state.value = _state.value.copy(running = false, url = "")
+        _state.value = _state.value.copy(
+            running = false,
+            url = "",
+            shareUrl = "",
+            sharedFileName = "",
+            shareOnly = false
+        )
         stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun clearShareCache() {
+        runCatching { File(cacheDir, "wifi_share").deleteRecursively() }
     }
 
     private fun buildNotification(url: String): Notification {
@@ -166,6 +354,23 @@ class WifiFileServerService : Service() {
             val rawPath = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
             val query = if (qIdx >= 0) rawTarget.substring(qIdx + 1) else ""
             val decodedPath = URLDecoder.decode(rawPath, "UTF-8")
+
+            // Direct single-file QR share route (/share/<name>), bypasses full directory browsing & PIN
+            val activeShare = sharedPayload
+            if (activeShare != null && (decodedPath == "/share/${activeShare.name}" || decodedPath == "/share")) {
+                if (method != "GET" && method != "HEAD") {
+                    sendText(output, 405, "Method Not Allowed")
+                    return
+                }
+                s.soTimeout = 120_000
+                sendSharedPayload(output, activeShare, headOnly = method == "HEAD")
+                return
+            }
+
+            if (shareStartedServer) {
+                sendText(output, 404, "Not Found")
+                return
+            }
 
             // Optional PIN gate via cookie or query
             if (sessionPin.isNotEmpty()) {
@@ -408,6 +613,94 @@ class WifiFileServerService : Service() {
         out.flush()
     }
 
+    private fun sendSharedPayload(out: OutputStream, payload: SharedPayload, headOnly: Boolean) {
+        val safeName = payload.name.replace("\"", "_")
+        val mime = payload.mimeType.ifBlank { "application/octet-stream" }
+
+        when {
+            payload.file != null -> {
+                val f = payload.file
+                if (!f.exists() || !f.isFile) {
+                    sendText(out, 404, "Not Found")
+                    return
+                }
+                val header = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: $mime\r\n")
+                    append("Content-Length: ${f.length()}\r\n")
+                    append("Content-Disposition: attachment; filename=\"$safeName\"\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(header.toByteArray(Charsets.UTF_8))
+                if (!headOnly) {
+                    FileInputStream(f).use { fis ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = fis.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                out.flush()
+            }
+            payload.uri != null -> {
+                val knownLength = resolveUriLength(payload.uri, payload.sizeBytes)
+                val stream = runCatching { contentResolver.openInputStream(payload.uri) }.getOrNull()
+                if (stream == null) {
+                    sendText(out, 404, "Not Found")
+                    return
+                }
+                stream.use { input ->
+                    val header = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Content-Type: $mime\r\n")
+                        if (knownLength >= 0L) {
+                            append("Content-Length: $knownLength\r\n")
+                        }
+                        append("Content-Disposition: attachment; filename=\"$safeName\"\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }
+                    out.write(header.toByteArray(Charsets.UTF_8))
+                    if (!headOnly) {
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    out.flush()
+                }
+            }
+            payload.textContent != null -> {
+                val bytes = payload.textContent
+                val header = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: $mime\r\n")
+                    append("Content-Length: ${bytes.size}\r\n")
+                    append("Content-Disposition: inline; filename=\"$safeName\"\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(header.toByteArray(Charsets.UTF_8))
+                if (!headOnly) {
+                    out.write(bytes)
+                }
+                out.flush()
+            }
+            else -> sendText(out, 404, "Not Found")
+        }
+    }
+
+    private fun resolveUriLength(uri: Uri, hint: Long): Long {
+        if (hint >= 0L) return hint
+        return runCatching {
+            contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length
+            } ?: -1L
+        }.getOrDefault(-1L)
+    }
+
     private fun sendHtml(out: OutputStream, html: String) {
         val bytes = html.toByteArray(Charsets.UTF_8)
         val header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
@@ -492,9 +785,17 @@ class WifiFileServerService : Service() {
     companion object {
         const val ACTION_START = "com.customos.files.action.START_WIFI_SERVER"
         const val ACTION_STOP = "com.customos.files.action.STOP_WIFI_SERVER"
+        const val ACTION_SHARE_FILE = "com.customos.files.action.SHARE_WIFI_FILE"
+        const val ACTION_STOP_SHARE = "com.customos.files.action.STOP_SHARE_WIFI_FILE"
         const val EXTRA_ROOT_PATH = "root_path"
         const val EXTRA_PIN = "pin"
         const val EXTRA_PORT = "port"
+        const val EXTRA_SHARE_URI = "share_uri"
+        const val EXTRA_SHARE_FILE_PATH = "share_file_path"
+        const val EXTRA_SHARE_TEXT = "share_text"
+        const val EXTRA_SHARE_NAME = "share_name"
+        const val EXTRA_SHARE_MIME = "share_mime"
+        const val EXTRA_SHARE_SIZE = "share_size"
 
         private const val CHANNEL_ID = "customfiles_wifi_server"
         private const val NOTIF_ID = 4410
@@ -526,6 +827,43 @@ class WifiFileServerService : Service() {
                 putExtra(EXTRA_PORT, port)
             }
             context.startForegroundService(intent)
+        }
+
+        fun startFileShare(
+            context: Context,
+            name: String,
+            mimeType: String,
+            uri: Uri? = null,
+            filePath: String? = null,
+            textContent: String? = null,
+            sizeBytes: Long = -1L,
+            port: Int = 8080,
+        ) {
+            val intent = Intent(context, WifiFileServerService::class.java).apply {
+                action = ACTION_SHARE_FILE
+                putExtra(EXTRA_SHARE_NAME, name)
+                putExtra(EXTRA_SHARE_MIME, mimeType)
+                putExtra(EXTRA_SHARE_SIZE, sizeBytes)
+                putExtra(EXTRA_PORT, port)
+                if (uri != null) {
+                    data = uri
+                    putExtra(EXTRA_SHARE_URI, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (!filePath.isNullOrBlank()) {
+                    putExtra(EXTRA_SHARE_FILE_PATH, filePath)
+                }
+                if (!textContent.isNullOrEmpty()) {
+                    putExtra(EXTRA_SHARE_TEXT, textContent)
+                }
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun stopFileShare(context: Context) {
+            context.startService(
+                Intent(context, WifiFileServerService::class.java).setAction(ACTION_STOP_SHARE)
+            )
         }
 
         fun stop(context: Context) {

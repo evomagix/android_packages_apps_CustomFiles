@@ -4,4 +4,13 @@
     <string name="wifi_server_channel_name">Servidor de archivos Wi-Fi</string>
     <string name="wifi_server_running">Servidor Wi-Fi activo</string>
     <string name="wifi_server_stop">Detener</string>
+    <string name="quick_wifi_share_label">Compartir por Wi-Fi QR</string>
+    <string name="quick_wifi_share_title">Compartir archivo por Wi-Fi</string>
+    <string name="quick_wifi_share_scan_hint">Escanea este código QR o abre el enlace en otro dispositivo conectado a la misma red Wi-Fi</string>
+    <string name="quick_wifi_share_copy">Copiar URL</string>
+    <string name="quick_wifi_share_copied">URL copiada</string>
+    <string name="quick_wifi_share_stop">Dejar de compartir</string>
+    <string name="quick_wifi_share_close">Cerrar</string>
+    <string name="quick_wifi_share_starting">Iniciando servidor Wi-Fi…</string>
+    <string name="wifi_server_qr_hint">Escanea para abrir en el navegador</string>
 </resources>

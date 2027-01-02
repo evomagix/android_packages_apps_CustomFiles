@@ -56,6 +56,11 @@
                 <data android:mimeType="application/xml" />
                 <data android:mimeType="image/*" />
             </intent-filter>
+            <intent-filter android:label="@string/quick_wifi_share_label">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
 
         <service

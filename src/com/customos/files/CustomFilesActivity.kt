@@ -43,9 +43,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.customos.files.data.FileEngine
 import com.customos.files.data.ViewerType
+import com.customos.files.server.WifiFileServerService
 import com.customos.files.ui.AnalyzerScreen
 import com.customos.files.ui.CustomFilesTheme
 import com.customos.files.ui.ExplorerScreen
+import com.customos.files.ui.QuickWifiShareDialog
 import com.customos.files.ui.VaultScreen
 import com.customos.files.ui.WifiServerScreen
 import com.customos.files.viewers.IntegratedFileViewer
@@ -55,6 +57,7 @@ import java.util.Locale
 class CustomFilesActivity : ComponentActivity() {
 
     private var externalFileToOpen by mutableStateOf<Pair<File, ViewerType>?>(null)
+    private var quickShareFileName by mutableStateOf<String?>(null)
     private var hasAllFilesAccess by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,6 +70,12 @@ class CustomFilesActivity : ComponentActivity() {
                 CustomFilesRoot(
                     hasPermission = hasAllFilesAccess,
                     externalViewer = externalFileToOpen,
+                    quickShareFileName = quickShareFileName,
+                    onDismissQuickShare = { quickShareFileName = null },
+                    onStopQuickShare = {
+                        WifiFileServerService.stopFileShare(this@CustomFilesActivity)
+                        quickShareFileName = null
+                    },
                     onClearExternalViewer = {
                         val f = externalFileToOpen?.first
                         if (f != null && f.absolutePath.startsWith(cacheDir.absolutePath)) {
@@ -95,11 +104,18 @@ class CustomFilesActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_VIEW) return
+        when (intent?.action) {
+            Intent.ACTION_VIEW -> handleViewIntent(intent)
+            Intent.ACTION_SEND -> handleSendIntent(intent)
+        }
+    }
+
+    private fun handleViewIntent(intent: Intent) {
         val uri = intent.data ?: return
         if (uri.scheme == "file" && uri.path != null) {
             val f = File(uri.path!!)
@@ -121,17 +137,116 @@ class CustomFilesActivity : ComponentActivity() {
         }
     }
 
-    private fun queryDisplayName(uri: Uri): String? = runCatching {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
+    private fun handleSendIntent(intent: Intent) {
+        val mime = intent.type ?: "application/octet-stream"
+        val streamUri = intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+
+        if (streamUri != null) {
+            if (streamUri.scheme == "file" && streamUri.path != null) {
+                val f = File(streamUri.path!!)
+                if (f.exists() && f.isFile) {
+                    quickShareFileName = f.name
+                    WifiFileServerService.startFileShare(
+                        context = this,
+                        name = f.name,
+                        mimeType = FileEngine.getMimeType(f).let { if (it == "*/*") mime else it },
+                        filePath = f.absolutePath,
+                        sizeBytes = f.length(),
+                    )
+                    return
+                }
+            }
+            val meta = queryDisplayMeta(streamUri)
+            val resolvedMime = contentResolver.getType(streamUri) ?: mime
+            val displayName = meta.first?.takeIf { it.isNotBlank() }
+                ?: streamUri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "shared_file"
+            val cachedShare = if (meta.second in 0L..(32L * 1024L * 1024L)) {
+                copyStreamToShareCache(streamUri, displayName)
+            } else {
+                null
+            }
+            quickShareFileName = displayName
+            if (cachedShare != null) {
+                WifiFileServerService.startFileShare(
+                    context = this,
+                    name = displayName,
+                    mimeType = resolvedMime,
+                    filePath = cachedShare.absolutePath,
+                    sizeBytes = cachedShare.length(),
+                )
+            } else {
+                WifiFileServerService.startFileShare(
+                    context = this,
+                    name = displayName,
+                    mimeType = resolvedMime,
+                    uri = streamUri,
+                    sizeBytes = meta.second,
+                )
+            }
+            return
         }
+
+        val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        if (!sharedText.isNullOrEmpty()) {
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val txtName = if (subject != null) "$subject.txt" else "shared_text.txt"
+            quickShareFileName = txtName
+            WifiFileServerService.startFileShare(
+                context = this,
+                name = txtName,
+                mimeType = "text/plain; charset=utf-8",
+                textContent = sharedText,
+            )
+        }
+    }
+
+    private fun copyStreamToShareCache(uri: Uri, name: String): File? = runCatching {
+        val shareDir = File(cacheDir, "wifi_share").apply {
+            mkdirs()
+            listFiles()?.forEach { it.delete() }
+        }
+        val safeName = File(name).name.replace(Regex("""[\r\n\t/\\:*?"<>|]"""), "_").ifBlank { "shared_file" }
+        val dst = File(shareDir, safeName)
+        contentResolver.openInputStream(uri)?.use { input ->
+            dst.outputStream().use { output -> input.copyTo(output, 65536) }
+        }
+        dst.takeIf { it.exists() && it.length() > 0L }
     }.getOrNull()
+
+    private fun queryDisplayName(uri: Uri): String? = queryDisplayMeta(uri).first
+
+    private fun queryDisplayMeta(uri: Uri): Pair<String?, Long> = runCatching {
+        contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null
+        )?.use { c ->
+            if (c.moveToFirst()) {
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx) else null
+                val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
+                name to size
+            } else {
+                null to -1L
+            }
+        } ?: (null to -1L)
+    }.getOrDefault(null to -1L)
 }
 
 @Composable
 private fun CustomFilesRoot(
     hasPermission: Boolean,
     externalViewer: Pair<File, ViewerType>?,
+    quickShareFileName: String?,
+    onDismissQuickShare: () -> Unit,
+    onStopQuickShare: () -> Unit,
     onClearExternalViewer: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
 ) {
@@ -139,6 +254,14 @@ private fun CustomFilesRoot(
     var tab by remember { mutableIntStateOf(0) }
     var activeViewer by remember { mutableStateOf<Pair<File, ViewerType>?>(null) }
     var pendingJumpDir by remember { mutableStateOf<String?>(null) }
+
+    if (quickShareFileName != null) {
+        QuickWifiShareDialog(
+            fileName = quickShareFileName,
+            onDismiss = onDismissQuickShare,
+            onStopSharing = onStopQuickShare,
+        )
+    }
 
     val openViewer = externalViewer ?: activeViewer
     if (openViewer != null) {
